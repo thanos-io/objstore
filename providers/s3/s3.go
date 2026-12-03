@@ -568,19 +568,33 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 
 	// TODO(https://github.com/thanos-io/thanos/issues/678): Remove guessing length when minio provider will support multipart upload without this.
 	size, err := objstore.TryToGetSize(r)
-	if err != nil && conditional {
+	// An ObjectSizer can report a negative size without an error, for example
+	// for a body without a Content-Length.
+	if err == nil && size < 0 {
+		err = errors.Errorf("reader reported a negative size %d", size)
+	}
+	switch {
+	case err != nil && conditional:
 		// A conditional write must use a single PutObject call, and minio-go
-		// needs the size for that call. This buffers the whole body in memory.
+		// needs the size for that call. This buffers the whole body in memory,
+		// so callers should pass a reader of known size.
 		level.Warn(b.logger).Log("msg", "could not guess file size for conditional upload; buffering the whole object in memory", "name", name, "err", err)
-		data, err := io.ReadAll(io.LimitReader(r, maxSinglePutObjectSize+1))
+		data, err := io.ReadAll(io.LimitReader(contextReader{ctx: ctx, r: r}, maxSinglePutObjectSize+1))
 		if err != nil {
 			return errors.Wrap(err, "read body of conditional upload")
 		}
 		r = bytes.NewReader(data)
 		size = int64(len(data))
-	} else if err != nil {
+	case err != nil:
 		level.Warn(b.logger).Log("msg", "could not guess file size for multipart upload; upload might be not optimized", "name", name, "err", err)
 		size = -1
+	}
+
+	// With SendContentMd5, minio-go copies a body that is not an io.ReaderAt
+	// and io.Seeker to hash it. A bytes.Reader over the same bytes avoids that
+	// copy.
+	if buf, ok := r.(*bytes.Buffer); ok && conditional {
+		r = bytes.NewReader(buf.Bytes())
 	}
 
 	putOpts, err := b.putObjectOptions(size, uploadOpts, sse)
@@ -603,6 +617,19 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 	}
 
 	return nil
+}
+
+// contextReader stops reading with the context error once ctx is done.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // isConditionalUpload reports whether the upload must only succeed if the
