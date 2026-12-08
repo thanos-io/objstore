@@ -4,7 +4,9 @@
 package gcs
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/prometheus/common/model"
 	"github.com/thanos-io/objstore/errutil"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
 
@@ -347,4 +350,103 @@ func TestNewBucketWithErrorRoundTripper(t *testing.T) {
 	_, err = bkt.Get(context.Background(), "test-bucket")
 	testutil.NotOk(t, err)
 	testutil.Assert(t, errutil.IsMockedError(err), "Expected RoundTripper error, got: %v", err)
+}
+
+func TestBucket_Upload_KnownSizeBelowChunkSizeIsSingleRequest(t *testing.T) {
+	svr, err := gcsemu.NewServer("127.0.0.1:0", gcsemu.Options{})
+	testutil.Ok(t, err)
+	defer svr.Close()
+
+	t.Setenv("STORAGE_EMULATOR_HOST", "")
+
+	var (
+		mu          sync.Mutex
+		uploadTypes []string
+	)
+	wrapRoundtripper := func(rt http.RoundTripper) http.RoundTripper {
+		return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			uploadType := r.URL.Query().Get("uploadType")
+			if uploadType == "" {
+				return rt.RoundTrip(r)
+			}
+			mu.Lock()
+			uploadTypes = append(uploadTypes, uploadType)
+			mu.Unlock()
+			if uploadType != "multipart" {
+				return nil, fmt.Errorf("unexpected %s upload", uploadType)
+			}
+			return rt.RoundTrip(r)
+		})
+	}
+
+	cfg := Config{
+		Bucket:   "test-bucket",
+		Endpoint: "http://" + svr.Addr,
+		noAuth:   true,
+	}
+	bkt, err := NewBucketWithConfig(context.Background(), log.NewNopLogger(), cfg, "test", wrapRoundtripper)
+	testutil.Ok(t, err)
+	defer bkt.Close()
+
+	for _, size := range []int{
+		0,
+		1,
+		googleapi.MinUploadChunkSize - 1,
+		googleapi.MinUploadChunkSize,
+		472_000,
+		googleapi.DefaultUploadChunkSize - 1,
+	} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			mu.Lock()
+			uploadTypes = nil
+			mu.Unlock()
+
+			payload := bytes.Repeat([]byte{0xab}, size)
+			testutil.Ok(t, bkt.Upload(context.Background(), "test-object", bytes.NewReader(payload)))
+
+			mu.Lock()
+			testutil.Equals(t, []string{"multipart"}, uploadTypes)
+			mu.Unlock()
+
+			rc, err := bkt.Get(context.Background(), "test-object")
+			testutil.Ok(t, err)
+			defer rc.Close()
+			got, err := io.ReadAll(rc)
+			testutil.Ok(t, err)
+			testutil.Equals(t, payload, got)
+		})
+	}
+}
+
+func BenchmarkBucket_Upload(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"bucket":"test-bucket","name":"test-object"}`)
+	}))
+	defer srv.Close()
+
+	b.Setenv("STORAGE_EMULATOR_HOST", "")
+
+	cfg := Config{
+		Bucket:   "test-bucket",
+		Endpoint: srv.URL,
+		noAuth:   true,
+	}
+	bkt, err := NewBucketWithConfig(context.Background(), log.NewNopLogger(), cfg, "test", nil)
+	testutil.Ok(b, err)
+	defer bkt.Close()
+
+	for _, size := range []int{64 << 10, 472_000, 4 << 20} {
+		payload := bytes.Repeat([]byte{0xab}, size)
+		b.Run(fmt.Sprintf("size=%d", size), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for b.Loop() {
+				if err := bkt.Upload(context.Background(), "test-object", bytes.NewReader(payload)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
