@@ -19,6 +19,7 @@ We use *breaking :warning:* to mark changes that are not backward compatible (re
 - [#298](https://github.com/thanos-io/objstore/pull/298) Azure: Only set a header if the ContentType is set.
 
 ### Fixed
+- [#306](https://github.com/thanos-io/objstore/pull/306) S3: Send conditional uploads as a single PutObject, so that `If-Match` and `If-None-Match` are enforced for bodies that would otherwise go multipart. Conditional uploads now need a body of known size of at most 5 GiB, the single PutObject limit, and return an error otherwise. With `send_content_md5` enabled, minio-go still buffers a known-size body in memory unless the reader implements `io.ReaderAt` and `io.Seeker` or is a `*bytes.Buffer`.
 - [#287](https://github.com/thanos-io/objstore/pull/287) S3: Fix goroutine leak in `Iter` and `IterWithAttributes` when iteration stops early.
 - [#283](https://github.com/thanos-io/objstore/pull/283) Metrics: Fix `objstore_bucket_operation_transferred_bytes` never recorded when the underlying reader is read via `io.ReaderAt` (e.g. concurrent multipart uploads).
 - [#294](https://github.com/thanos-io/objstore/pull/294) S3: *breaking :warning:* Return credential retrieval errors when `aws_sdk_auth` is set instead of silently falling back to anonymous (unsigned) requests.
