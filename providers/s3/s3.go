@@ -101,7 +101,11 @@ const (
 
 	// maxSinglePutObjectSize is the largest body in bytes that AWS S3 accepts
 	// in a single PutObject call. Some S3-compatible stores accept less.
+	// See https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html.
 	maxSinglePutObjectSize = 5 * 1024 * 1024 * 1024
+
+	// singlePutObjectLimitDocs documents the limit of a single PutObject call.
+	singlePutObjectLimitDocs = "https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html"
 )
 
 var DefaultConfig = Config{
@@ -573,28 +577,25 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 	if err == nil && size < 0 {
 		err = errors.Errorf("reader reported a negative size %d", size)
 	}
-	switch {
-	case err != nil && conditional:
-		// A conditional write must use a single PutObject call, and minio-go
-		// needs the size for that call. This buffers the whole body in memory,
-		// so callers should pass a reader of known size.
-		level.Warn(b.logger).Log("msg", "could not guess file size for conditional upload; buffering the whole object in memory", "name", name, "err", err)
-		data, err := io.ReadAll(io.LimitReader(contextReader{ctx: ctx, r: r}, maxSinglePutObjectSize+1))
-		if err != nil {
-			return errors.Wrap(err, "read body of conditional upload")
+	if err != nil {
+		if conditional {
+			// A conditional write must use a single PutObject call, and
+			// minio-go needs the size for that call.
+			return fmt.Errorf("%w: a conditional upload needs a reader of known size, such as *os.File, *bytes.Reader, *bytes.Buffer, *strings.Reader or an objstore.ObjectSizer: %v", objstore.ErrUploadOptionNotSupported, err)
 		}
-		r = bytes.NewReader(data)
-		size = int64(len(data))
-	case err != nil:
 		level.Warn(b.logger).Log("msg", "could not guess file size for multipart upload; upload might be not optimized", "name", name, "err", err)
 		size = -1
 	}
 
 	// With SendContentMd5, minio-go copies a body that is not an io.ReaderAt
 	// and io.Seeker to hash it. A bytes.Reader over the same bytes avoids that
-	// copy.
+	// copy. Upload still drains buf, as minio-go does when it reads a buffer
+	// for a single PutObject call.
 	if buf, ok := r.(*bytes.Buffer); ok && conditional {
 		r = bytes.NewReader(buf.Bytes())
+		// Next takes at most Len() bytes, so it is safe even if buf was read
+		// or emptied before Upload returns.
+		defer buf.Next(buf.Len())
 	}
 
 	putOpts, err := b.putObjectOptions(size, uploadOpts, sse)
@@ -611,25 +612,12 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 		putOpts,
 	); err != nil {
 		if conditional && minio.ToErrorResponse(errors.Cause(err)).Code == "EntityTooLarge" {
-			return errors.Wrap(err, "upload s3 object: a conditional write must fit in a single PutObject call")
+			return errors.Wrapf(err, "upload s3 object: a conditional write must fit in a single PutObject call of at most %d bytes (see %s)", int64(maxSinglePutObjectSize), singlePutObjectLimitDocs)
 		}
 		return errors.Wrap(err, "upload s3 object")
 	}
 
 	return nil
-}
-
-// contextReader stops reading with the context error once ctx is done.
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c contextReader) Read(p []byte) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return c.r.Read(p)
 }
 
 // isConditionalUpload reports whether the upload must only succeed if the
@@ -675,7 +663,7 @@ func (b *Bucket) putObjectOptions(size int64, uploadOpts objstore.UploadObjectPa
 			return minio.PutObjectOptions{}, errors.New("conditional upload needs a known object size")
 		}
 		if size > maxSinglePutObjectSize {
-			return minio.PutObjectOptions{}, errors.Errorf("conditional upload of %d bytes exceeds the single PutObject limit of %d bytes", size, int64(maxSinglePutObjectSize))
+			return minio.PutObjectOptions{}, errors.Errorf("conditional upload of %d bytes exceeds the single PutObject limit of %d bytes (see %s)", size, int64(maxSinglePutObjectSize), singlePutObjectLimitDocs)
 		}
 		putOpts.DisableMultipart = true
 	}

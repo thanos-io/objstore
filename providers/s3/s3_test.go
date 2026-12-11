@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -840,10 +841,11 @@ func (r sizedReader) ObjectSize() (int64, error) { return r.size, nil }
 
 // recordedRequest is a request that a conditional upload test received.
 type recordedRequest struct {
-	method     string
-	query      url.Values
-	header     http.Header
-	bodyLength int
+	method        string
+	query         url.Values
+	header        http.Header
+	contentLength int64
+	bodyLength    int
 }
 
 func TestBucket_UploadConditional(t *testing.T) {
@@ -855,19 +857,21 @@ func TestBucket_UploadConditional(t *testing.T) {
 	// every request in the test goroutine that calls Upload.
 	newBucket := func(t *testing.T, status int, respBody string) (*Bucket, *[]recordedRequest) {
 		var requests []recordedRequest
-		cfg := Config{
-			Bucket:    "conditional-upload-bucket",
-			Endpoint:  endpoint,
-			Region:    "us-east-1",
-			AccessKey: "access-key",
-			SecretKey: "secret-key",
-		}
+		cfg := DefaultConfig
+		cfg.Bucket = "conditional-upload-bucket"
+		cfg.Endpoint = endpoint
+		cfg.Region = "us-east-1"
+		cfg.AccessKey = "access-key"
+		cfg.SecretKey = "secret-key"
 		cfg.HTTPConfig.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			n, err := io.Copy(io.Discard, r.Body)
-			if err != nil {
-				return nil, err
+			var n int64
+			if r.Body != nil {
+				var err error
+				if n, err = io.Copy(io.Discard, r.Body); err != nil {
+					return nil, err
+				}
 			}
-			requests = append(requests, recordedRequest{method: r.Method, query: r.URL.Query(), header: r.Header.Clone(), bodyLength: int(n)})
+			requests = append(requests, recordedRequest{method: r.Method, query: r.URL.Query(), header: r.Header.Clone(), contentLength: r.ContentLength, bodyLength: int(n)})
 
 			w := httptest.NewRecorder()
 			if status != http.StatusOK {
@@ -890,7 +894,9 @@ func TestBucket_UploadConditional(t *testing.T) {
 		put := requests[0]
 		testutil.Equals(t, http.MethodPut, put.method)
 		testutil.Assert(t, !put.query.Has("uploadId") && !put.query.Has("uploads"), "expected a single PUT, got query %v", put.query)
+		testutil.Equals(t, int64(len(body)), put.contentLength)
 		testutil.Equals(t, len(body), put.bodyLength)
+		testutil.Assert(t, put.header.Get("Content-Md5") != "", "expected a Content-Md5 header")
 		testutil.Equals(t, wantValue, put.header.Get(wantHeader))
 	}
 
@@ -902,21 +908,6 @@ func TestBucket_UploadConditional(t *testing.T) {
 		wantValue  string
 	}{
 		{
-			name: "if-match upload of unknown size over 16 MiB is sent as a single PUT with a known size",
-			// objstore.TryToGetSize cannot get the size of an io.MultiReader.
-			reader:     func() io.Reader { return io.MultiReader(bytes.NewReader(body)) },
-			opt:        ifMatch,
-			wantHeader: "If-Match",
-			wantValue:  `"original-etag"`,
-		},
-		{
-			name:       "if-not-exists upload of unknown size over 16 MiB is sent as a single PUT with a known size",
-			reader:     func() io.Reader { return io.MultiReader(bytes.NewReader(body)) },
-			opt:        objstore.WithIfNotExists(),
-			wantHeader: "If-None-Match",
-			wantValue:  "*",
-		},
-		{
 			name:       "if-match upload of known size over 16 MiB is sent as a single PUT",
 			reader:     func() io.Reader { return bytes.NewReader(body) },
 			opt:        ifMatch,
@@ -924,18 +915,11 @@ func TestBucket_UploadConditional(t *testing.T) {
 			wantValue:  `"original-etag"`,
 		},
 		{
-			name:       "if-match upload from a bytes.Buffer over 16 MiB is sent as a single PUT",
-			reader:     func() io.Reader { return bytes.NewBuffer(body) },
-			opt:        ifMatch,
-			wantHeader: "If-Match",
-			wantValue:  `"original-etag"`,
-		},
-		{
-			name:       "if-match upload from a reader that reports a negative size is sent as a single PUT with a known size",
-			reader:     func() io.Reader { return sizedReader{Reader: io.MultiReader(bytes.NewReader(body)), size: -1} },
-			opt:        ifMatch,
-			wantHeader: "If-Match",
-			wantValue:  `"original-etag"`,
+			name:       "if-not-exists upload of known size over 16 MiB is sent as a single PUT",
+			reader:     func() io.Reader { return bytes.NewReader(body) },
+			opt:        objstore.WithIfNotExists(),
+			wantHeader: "If-None-Match",
+			wantValue:  "*",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -945,6 +929,41 @@ func TestBucket_UploadConditional(t *testing.T) {
 			requireSinglePut(t, *requests, tc.wantHeader, tc.wantValue)
 		})
 	}
+
+	t.Run("if-match upload from a bytes.Buffer over 16 MiB is sent as a single PUT and drains the buffer", func(t *testing.T) {
+		bkt, requests := newBucket(t, http.StatusOK, "")
+		buf := bytes.NewBuffer(slices.Clone(body))
+
+		testutil.Ok(t, bkt.Upload(context.Background(), "conditional-upload-object", buf, ifMatch))
+		requireSinglePut(t, *requests, "If-Match", `"original-etag"`)
+		testutil.Equals(t, 0, buf.Len())
+	})
+
+	for _, tc := range []struct {
+		name   string
+		reader io.Reader
+	}{
+		// objstore.TryToGetSize cannot get the size of an io.MultiReader.
+		{name: "conditional upload of unknown size returns an unsupported option error and sends nothing", reader: io.MultiReader(bytes.NewReader(body))},
+		{name: "conditional upload from a reader that reports a negative size returns an unsupported option error and sends nothing", reader: sizedReader{Reader: bytes.NewReader(body), size: -1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bkt, requests := newBucket(t, http.StatusOK, "")
+
+			err := bkt.Upload(context.Background(), "conditional-upload-object", tc.reader, ifMatch)
+			testutil.Assert(t, errors.Is(err, objstore.ErrUploadOptionNotSupported), "expected ErrUploadOptionNotSupported, got %v", err)
+			testutil.Assert(t, strings.Contains(err.Error(), "needs a reader of known size"), "expected the known size error, got %v", err)
+			testutil.Equals(t, 0, len(*requests))
+		})
+	}
+
+	t.Run("if-match upload from a bytes.Buffer that fails drains the buffer like a plain single PUT", func(t *testing.T) {
+		bkt, _ := newBucket(t, http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>`)
+		buf := bytes.NewBuffer(slices.Clone(body))
+
+		testutil.NotOk(t, bkt.Upload(context.Background(), "conditional-upload-object", buf, ifMatch))
+		testutil.Equals(t, 0, buf.Len())
+	})
 
 	t.Run("if-match upload that fails the precondition returns an error that IsConditionNotMetErr detects", func(t *testing.T) {
 		bkt, _ := newBucket(t, http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>`)
@@ -959,18 +978,6 @@ func TestBucket_UploadConditional(t *testing.T) {
 
 		err := bkt.Upload(context.Background(), "conditional-upload-object", bytes.NewReader(body), ifMatch)
 		testutil.NotOk(t, err)
-		testutil.Assert(t, strings.Contains(err.Error(), "a conditional write must fit in a single PutObject call"), "expected the single PutObject error, got %v", err)
-	})
-
-	t.Run("conditional upload of unknown size with a canceled context returns the context error without reading the body", func(t *testing.T) {
-		bkt, requests := newBucket(t, http.StatusOK, "")
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		src := bytes.NewReader(body)
-		err := bkt.Upload(ctx, "conditional-upload-object", io.MultiReader(src), ifMatch)
-		testutil.Assert(t, errors.Is(err, context.Canceled), "expected context.Canceled, got %v", err)
-		testutil.Equals(t, len(body), src.Len())
-		testutil.Equals(t, 0, len(*requests))
+		testutil.Assert(t, strings.Contains(err.Error(), "a conditional write must fit in a single PutObject call of at most 5368709120 bytes"), "expected the single PutObject error, got %v", err)
 	})
 }
