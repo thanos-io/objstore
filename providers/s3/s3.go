@@ -5,6 +5,7 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -97,6 +98,14 @@ const (
 
 	// Storage class header.
 	amzStorageClass = "X-Amz-Storage-Class"
+
+	// maxSinglePutObjectSize is the largest body in bytes that AWS S3 accepts
+	// in a single PutObject call. Some S3-compatible stores accept less.
+	// See https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html.
+	maxSinglePutObjectSize = 5 * 1024 * 1024 * 1024
+
+	// singlePutObjectLimitDocs documents the limit of a single PutObject call.
+	singlePutObjectLimitDocs = "https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html"
 )
 
 var DefaultConfig = Config{
@@ -558,13 +567,82 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 		return err
 	}
 
+	uploadOpts := objstore.ApplyObjectUploadOptions(opts...)
+	conditional := isConditionalUpload(uploadOpts)
+
 	// TODO(https://github.com/thanos-io/thanos/issues/678): Remove guessing length when minio provider will support multipart upload without this.
 	size, err := objstore.TryToGetSize(r)
+	// An ObjectSizer can report a negative size without an error, for example
+	// for a body without a Content-Length.
+	if err == nil && size < 0 {
+		err = errors.Errorf("reader reported a negative size %d", size)
+	}
 	if err != nil {
+		if conditional {
+			// A conditional write must use a single PutObject call, and
+			// minio-go needs the size for that call.
+			return fmt.Errorf("upload s3 object: a conditional upload needs a reader of known size, such as *os.File, *bytes.Reader, *bytes.Buffer, *strings.Reader or an objstore.ObjectSizer: %w", err)
+		}
 		level.Warn(b.logger).Log("msg", "could not guess file size for multipart upload; upload might be not optimized", "name", name, "err", err)
 		size = -1
 	}
 
+	putOpts, err := b.putObjectOptions(size, uploadOpts, sse)
+	if err != nil {
+		return err
+	}
+
+	// With SendContentMd5, minio-go copies a body that is not an io.ReaderAt
+	// and io.Seeker to hash it. A bytes.Reader over the same bytes avoids that
+	// copy.
+	buf, isBuffer := r.(*bytes.Buffer)
+	isBuffer = isBuffer && conditional
+	if isBuffer {
+		r = bytes.NewReader(buf.Bytes())
+	}
+
+	if _, err := b.client.PutObject(
+		ctx,
+		b.name,
+		name,
+		r,
+		size,
+		putOpts,
+	); err != nil {
+		if isBuffer {
+			// net/http can still read the body after an early error response,
+			// so detach buf from the bytes that the request reads.
+			*buf = bytes.Buffer{}
+		}
+		if conditional && minio.ToErrorResponse(errors.Cause(err)).Code == "EntityTooLarge" {
+			return errors.Wrapf(err, "upload s3 object: a conditional write of %d bytes must fit in a single PutObject call (at most %d bytes on AWS S3, or less on some S3-compatible stores; see %s)", size, int64(maxSinglePutObjectSize), singlePutObjectLimitDocs)
+		}
+		return errors.Wrap(err, "upload s3 object")
+	}
+
+	if isBuffer {
+		// S3 read the whole body to accept the upload, so the request no
+		// longer reads buf.
+		buf.Next(buf.Len())
+	}
+	return nil
+}
+
+// isConditionalUpload reports whether the upload must only succeed if the
+// current object matches a condition.
+func isConditionalUpload(uploadOpts objstore.UploadObjectParams) bool {
+	return uploadOpts.IfNotExists || uploadOpts.Condition != nil
+}
+
+// putObjectOptions returns the PutObject options for a body of the given
+// size. A negative size means that the size is unknown.
+//
+// A conditional write always uses a single PutObject call, so it needs a
+// known size of at most maxSinglePutObjectSize. For a multipart upload, S3
+// checks the condition only on CompleteMultipartUpload. minio-go does not
+// send the condition headers with that call, so a multipart write would
+// succeed unconditionally.
+func (b *Bucket) putObjectOptions(size int64, uploadOpts objstore.UploadObjectParams, sse encrypt.ServerSide) (minio.PutObjectOptions, error) {
 	partSize := b.partSize
 	if size >= 0 && size < int64(partSize) {
 		partSize = 0
@@ -574,9 +652,7 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 	userMetadata := make(map[string]string, len(b.putUserMetadata))
 	maps.Copy(userMetadata, b.putUserMetadata)
 
-	uploadOpts := objstore.ApplyObjectUploadOptions(opts...)
-
-	putOpts := &minio.PutObjectOptions{
+	putOpts := minio.PutObjectOptions{
 		DisableMultipart:     b.disableMultipart,
 		PartSize:             partSize,
 		ServerSideEncryption: sse,
@@ -590,28 +666,27 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 		ContentType: uploadOpts.ContentType,
 	}
 
+	if isConditionalUpload(uploadOpts) {
+		if size < 0 {
+			return minio.PutObjectOptions{}, errors.New("conditional upload needs a known object size")
+		}
+		if size > maxSinglePutObjectSize {
+			return minio.PutObjectOptions{}, errors.Errorf("conditional upload of %d bytes exceeds the single PutObject limit of %d bytes (see %s)", size, int64(maxSinglePutObjectSize), singlePutObjectLimitDocs)
+		}
+		putOpts.DisableMultipart = true
+	}
+
 	if uploadOpts.IfNotExists {
 		putOpts.SetMatchETagExcept("*")
 	} else if uploadOpts.Condition != nil {
 		// If-None-Match with header values other than "*" is not supported by AWS yet.
 		if uploadOpts.IfNotMatch {
-			return fmt.Errorf("%w: IfNotMatch with a specific ETag is not supported by S3", objstore.ErrUploadOptionNotSupported)
+			return minio.PutObjectOptions{}, fmt.Errorf("%w: IfNotMatch with a specific ETag is not supported by S3", objstore.ErrUploadOptionNotSupported)
 		}
 		putOpts.SetMatchETag(uploadOpts.Condition.Value)
 	}
 
-	if _, err := b.client.PutObject(
-		ctx,
-		b.name,
-		name,
-		r,
-		size,
-		*putOpts,
-	); err != nil {
-		return errors.Wrap(err, "upload s3 object")
-	}
-
-	return nil
+	return putOpts, nil
 }
 
 func (b *Bucket) SupportedObjectUploadOptions() []objstore.ObjectUploadOptionType {
