@@ -17,6 +17,7 @@ We use *breaking :warning:* to mark changes that are not backward compatible (re
 - [#257](https://github.com/thanos-io/objstore/pull/257) GCS: Add `endpoint` config for regional endpoints and GCS-compatible backends.
 - [#298](https://github.com/thanos-io/objstore/pull/298) GCS: Pass through a ContentType regardless of whether chunk size is set.
 - [#298](https://github.com/thanos-io/objstore/pull/298) Azure: Only set a header if the ContentType is set.
+- [#303](https://github.com/thanos-io/objstore/pull/303) OSS: Stream multipart upload in `Upload` when object size is unknown (part of thanos-io/thanos#678).
 
 ### Fixed
 - [#306](https://github.com/thanos-io/objstore/pull/306) S3: *breaking :warning:* Send conditional uploads as a single PutObject, so that `If-Match` and `If-None-Match` are enforced for bodies that would otherwise go multipart. Conditional uploads now need a body of known size of at most 5 GiB, the single PutObject limit, and return an error otherwise. With `send_content_md5` enabled, minio-go still buffers a known-size body in memory unless the reader implements `io.ReaderAt` and `io.Seeker` or is a `*bytes.Buffer`.
