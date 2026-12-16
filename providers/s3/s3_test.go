@@ -944,25 +944,31 @@ func TestBucket_UploadConditional(t *testing.T) {
 		reader io.Reader
 	}{
 		// objstore.TryToGetSize cannot get the size of an io.MultiReader.
-		{name: "conditional upload of unknown size returns an unsupported option error and sends nothing", reader: io.MultiReader(bytes.NewReader(body))},
-		{name: "conditional upload from a reader that reports a negative size returns an unsupported option error and sends nothing", reader: sizedReader{Reader: bytes.NewReader(body), size: -1}},
+		{name: "conditional upload of unknown size returns an error and sends nothing", reader: io.MultiReader(bytes.NewReader(body))},
+		{name: "conditional upload from a reader that reports a negative size returns an error and sends nothing", reader: sizedReader{Reader: bytes.NewReader(body), size: -1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bkt, requests := newBucket(t, http.StatusOK, "")
 
 			err := bkt.Upload(context.Background(), "conditional-upload-object", tc.reader, ifMatch)
-			testutil.Assert(t, errors.Is(err, objstore.ErrUploadOptionNotSupported), "expected ErrUploadOptionNotSupported, got %v", err)
+			testutil.NotOk(t, err)
 			testutil.Assert(t, strings.Contains(err.Error(), "needs a reader of known size"), "expected the known size error, got %v", err)
 			testutil.Equals(t, 0, len(*requests))
 		})
 	}
 
-	t.Run("if-match upload from a bytes.Buffer that fails drains the buffer like a plain single PUT", func(t *testing.T) {
+	t.Run("if-match upload from a bytes.Buffer that fails empties the buffer and detaches it from the request body", func(t *testing.T) {
 		bkt, _ := newBucket(t, http.StatusPreconditionFailed, `<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>`)
 		buf := bytes.NewBuffer(slices.Clone(body))
+		sent := buf.Bytes()
 
 		testutil.NotOk(t, bkt.Upload(context.Background(), "conditional-upload-object", buf, ifMatch))
 		testutil.Equals(t, 0, buf.Len())
+
+		// net/http can still read the request body after Upload returns, so a
+		// write to buf must not change the bytes of the request.
+		buf.WriteString("x")
+		testutil.Equals(t, byte('a'), sent[0])
 	})
 
 	t.Run("if-match upload that fails the precondition returns an error that IsConditionNotMetErr detects", func(t *testing.T) {
@@ -978,6 +984,6 @@ func TestBucket_UploadConditional(t *testing.T) {
 
 		err := bkt.Upload(context.Background(), "conditional-upload-object", bytes.NewReader(body), ifMatch)
 		testutil.NotOk(t, err)
-		testutil.Assert(t, strings.Contains(err.Error(), "a conditional write must fit in a single PutObject call of at most 5368709120 bytes"), "expected the single PutObject error, got %v", err)
+		testutil.Assert(t, strings.Contains(err.Error(), "must fit in a single PutObject call (at most 5368709120 bytes on AWS S3, or less on some S3-compatible stores"), "expected the single PutObject error, got %v", err)
 	})
 }

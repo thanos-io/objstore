@@ -581,26 +581,24 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 		if conditional {
 			// A conditional write must use a single PutObject call, and
 			// minio-go needs the size for that call.
-			return fmt.Errorf("%w: a conditional upload needs a reader of known size, such as *os.File, *bytes.Reader, *bytes.Buffer, *strings.Reader or an objstore.ObjectSizer: %v", objstore.ErrUploadOptionNotSupported, err)
+			return fmt.Errorf("upload s3 object: a conditional upload needs a reader of known size, such as *os.File, *bytes.Reader, *bytes.Buffer, *strings.Reader or an objstore.ObjectSizer: %w", err)
 		}
 		level.Warn(b.logger).Log("msg", "could not guess file size for multipart upload; upload might be not optimized", "name", name, "err", err)
 		size = -1
 	}
 
-	// With SendContentMd5, minio-go copies a body that is not an io.ReaderAt
-	// and io.Seeker to hash it. A bytes.Reader over the same bytes avoids that
-	// copy. Upload still drains buf, as minio-go does when it reads a buffer
-	// for a single PutObject call.
-	if buf, ok := r.(*bytes.Buffer); ok && conditional {
-		r = bytes.NewReader(buf.Bytes())
-		// Next takes at most Len() bytes, so it is safe even if buf was read
-		// or emptied before Upload returns.
-		defer buf.Next(buf.Len())
-	}
-
 	putOpts, err := b.putObjectOptions(size, uploadOpts, sse)
 	if err != nil {
 		return err
+	}
+
+	// With SendContentMd5, minio-go copies a body that is not an io.ReaderAt
+	// and io.Seeker to hash it. A bytes.Reader over the same bytes avoids that
+	// copy.
+	buf, isBuffer := r.(*bytes.Buffer)
+	isBuffer = isBuffer && conditional
+	if isBuffer {
+		r = bytes.NewReader(buf.Bytes())
 	}
 
 	if _, err := b.client.PutObject(
@@ -611,12 +609,22 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 		size,
 		putOpts,
 	); err != nil {
+		if isBuffer {
+			// net/http can still read the body after an early error response,
+			// so detach buf from the bytes that the request reads.
+			*buf = bytes.Buffer{}
+		}
 		if conditional && minio.ToErrorResponse(errors.Cause(err)).Code == "EntityTooLarge" {
-			return errors.Wrapf(err, "upload s3 object: a conditional write must fit in a single PutObject call of at most %d bytes (see %s)", int64(maxSinglePutObjectSize), singlePutObjectLimitDocs)
+			return errors.Wrapf(err, "upload s3 object: a conditional write of %d bytes must fit in a single PutObject call (at most %d bytes on AWS S3, or less on some S3-compatible stores; see %s)", size, int64(maxSinglePutObjectSize), singlePutObjectLimitDocs)
 		}
 		return errors.Wrap(err, "upload s3 object")
 	}
 
+	if isBuffer {
+		// S3 read the whole body to accept the upload, so the request no
+		// longer reads buf.
+		buf.Next(buf.Len())
+	}
 	return nil
 }
 
