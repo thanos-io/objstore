@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/efficientgo/core/logerrcapture"
 	"github.com/go-kit/log"
@@ -24,6 +25,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/pkg/errors"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/version"
 	"gopkg.in/yaml.v2"
 
@@ -108,6 +110,8 @@ const (
 	singlePutObjectLimitDocs = "https://docs.aws.amazon.com/AmazonS3/latest/userguide/upload-objects.html"
 )
 
+const defaultSTSTimeout = 30 * time.Second
+
 var DefaultConfig = Config{
 	PutUserMetadata:  map[string]string{},
 	HTTPConfig:       exthttp.DefaultHTTPConfig,
@@ -115,6 +119,7 @@ var DefaultConfig = Config{
 	PartSize:         1024 * 1024 * 64, // 64MB.
 	BucketLookupType: AutoLookup,
 	SendContentMd5:   true, // Default to using MD5.
+	STSTimeout:       model.Duration(defaultSTSTimeout),
 }
 
 // HTTPConfig exists here only because Cortex depends on it, and we depend on Cortex.
@@ -143,10 +148,11 @@ type Config struct {
 	DisableMultipart   bool               `yaml:"disable_multipart"`
 	// PartSize used for multipart upload. Only used if uploaded object size is known and larger than configured PartSize.
 	// NOTE we need to make sure this number does not produce more parts than 10 000.
-	PartSize    uint64    `yaml:"part_size"`
-	SSEConfig   SSEConfig `yaml:"sse_config"`
-	STSEndpoint string    `yaml:"sts_endpoint"`
-	MaxRetries  int       `yaml:"max_retries"`
+	PartSize    uint64         `yaml:"part_size"`
+	SSEConfig   SSEConfig      `yaml:"sse_config"`
+	STSEndpoint string         `yaml:"sts_endpoint"`
+	STSTimeout  model.Duration `yaml:"sts_timeout"`
+	MaxRetries  int            `yaml:"max_retries"`
 }
 
 // SSEConfig deals with the configuration of SSE for Minio. The following options are valid:
@@ -241,12 +247,17 @@ func NewBucketWithConfig(logger log.Logger, config Config, component string, wra
 			},
 		})})
 	} else {
+		stsTimeout := time.Duration(config.STSTimeout)
+		if stsTimeout <= 0 {
+			stsTimeout = defaultSTSTimeout
+		}
 		creds = credentials.NewChainCredentials([]credentials.Provider{
 			wrapCredentialsProvider(&credentials.EnvAWS{}),
 			wrapCredentialsProvider(&credentials.FileAWSCredentials{}),
 			wrapCredentialsProvider(&credentials.IAM{
 				Client: &http.Client{
 					Transport: http.DefaultTransport,
+					Timeout:   stsTimeout,
 				},
 				Endpoint: config.STSEndpoint,
 			}),

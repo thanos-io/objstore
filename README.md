@@ -225,6 +225,7 @@ config:
     kms_encryption_context: {}
     encryption_key: ""
   sts_endpoint: ""
+  sts_timeout: 30s
   max_retries: 0
 prefix: ""
 ```

@@ -27,6 +27,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/pkg/errors"
+	"github.com/prometheus/common/model"
 
 	"github.com/thanos-io/objstore"
 	"github.com/thanos-io/objstore/errutil"
@@ -986,4 +987,67 @@ func TestBucket_UploadConditional(t *testing.T) {
 		testutil.NotOk(t, err)
 		testutil.Assert(t, strings.Contains(err.Error(), "must fit in a single PutObject call (at most 5368709120 bytes on AWS S3, or less on some S3-compatible stores"), "expected the single PutObject error, got %v", err)
 	})
+}
+
+func TestParseConfig_STSTimeout(t *testing.T) {
+	cfg, err := parseConfig([]byte(`bucket: abcd`))
+	testutil.Ok(t, err)
+	testutil.Equals(t, 30*time.Second, time.Duration(cfg.STSTimeout))
+
+	cfg, err = parseConfig([]byte(`bucket: abcd
+sts_timeout: 7s`))
+	testutil.Ok(t, err)
+	testutil.Equals(t, 7*time.Second, time.Duration(cfg.STSTimeout))
+}
+
+func TestBucket_Upload_STSTimeout(t *testing.T) {
+	var stsRequests atomic.Int32
+	release := make(chan struct{})
+	sts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stsRequests.Inc()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		sts.CloseClientConnections()
+		sts.Close()
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(srv.Close)
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	testutil.Ok(t, os.WriteFile(tokenFile, []byte("token"), 0o600))
+	for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY", "AWS_SECRET_KEY", "AWS_SESSION_TOKEN"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "credentials"))
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", tokenFile)
+	t.Setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test")
+
+	cfg := DefaultConfig
+	cfg.Bucket = "sts-bucket"
+	cfg.Endpoint = srv.Listener.Addr().String()
+	cfg.Insecure = true
+	cfg.Region = "us-east-1"
+	cfg.STSEndpoint = sts.URL
+	cfg.STSTimeout = model.Duration(500 * time.Millisecond)
+	bkt, err := NewBucketWithConfig(log.NewNopLogger(), cfg, "test", nil)
+	testutil.Ok(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = bkt.Upload(context.Background(), "test", strings.NewReader("data"))
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upload did not return while STS never answers")
+	}
+	testutil.Assert(t, stsRequests.Load() > 0, "expected the upload to request credentials from STS")
 }
