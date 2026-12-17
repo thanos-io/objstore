@@ -307,7 +307,14 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 	if err != nil {
 		return fmt.Errorf("upload already in progress for %s, retry, creating swap file failed: %w", name, err)
 	}
+	// The swap file is the lock of the upload. A successful rename releases it,
+	// and another upload can then create a new swap file at the same path, so
+	// only remove the swap file while this upload still owns it.
+	swapped := false
 	defer errcapture.Do(&err, func() error {
+		if swapped {
+			return nil
+		}
 		err := os.Remove(swap)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -359,6 +366,7 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 	if err := os.Rename(swap, file); err != nil {
 		return err
 	}
+	swapped = true
 
 	return
 }
