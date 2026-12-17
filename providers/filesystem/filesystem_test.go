@@ -6,7 +6,6 @@ package filesystem
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/efficientgo/core/testutil"
+	"github.com/pkg/errors"
 
 	"github.com/thanos-io/objstore"
 )
