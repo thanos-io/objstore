@@ -32,6 +32,8 @@ const (
 	DirDelim = '/'
 	// SegmentsDir represent name of the directory in bucket, where to store file parts of SLO and DLO.
 	SegmentsDir = "segments/"
+
+	iterPageSize = 1000
 )
 
 var DefaultConfig = Config{
@@ -237,6 +239,7 @@ func (c *Container) Iter(ctx context.Context, dir string, f func(string) error, 
 	}
 
 	listOptions := &swift.ObjectsOpts{
+		Limit:     iterPageSize,
 		Prefix:    dir,
 		Delimiter: DirDelim,
 	}
@@ -244,10 +247,14 @@ func (c *Container) Iter(ctx context.Context, dir string, f func(string) error, 
 		listOptions.Delimiter = rune(0)
 	}
 
-	return c.connection.ObjectsWalk(c.name, listOptions, func(opts *swift.ObjectsOpts) (interface{}, error) {
-		objects, err := c.connection.ObjectNames(c.name, opts)
+	for {
+		objects, err := c.connection.ObjectNames(c.name, listOptions)
 		if err != nil {
-			return objects, errors.Wrap(err, "list object names")
+			return errors.Wrap(err, "list object names")
+		}
+		// Servers may return short pages, so only an empty or repeated page ends the listing.
+		if len(objects) == 0 || objects[len(objects)-1] == listOptions.Marker {
+			return nil
 		}
 
 		for _, object := range objects {
@@ -255,11 +262,11 @@ func (c *Container) Iter(ctx context.Context, dir string, f func(string) error, 
 				continue
 			}
 			if err := f(object); err != nil {
-				return objects, errors.Wrap(err, "iteration over objects")
+				return errors.Wrap(err, "iteration over objects")
 			}
 		}
-		return objects, nil
-	})
+		listOptions.Marker = objects[len(objects)-1]
+	}
 }
 
 func (c *Container) IterWithAttributes(ctx context.Context, dir string, f func(attrs objstore.IterObjectAttributes) error, options ...objstore.IterOption) error {
