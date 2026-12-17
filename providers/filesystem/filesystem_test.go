@@ -6,13 +6,18 @@ package filesystem
 import (
 	"bytes"
 	"context"
+	"io"
+	"io/fs"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/efficientgo/core/testutil"
+	"github.com/pkg/errors"
 
 	"github.com/thanos-io/objstore"
 )
@@ -189,4 +194,86 @@ func TestDelete_CancelledContext(t *testing.T) {
 	err = b.Delete(ctx, "some-file")
 	testutil.NotOk(t, err)
 	testutil.Equals(t, context.Canceled, err)
+}
+
+func TestUpload_ConcurrentConditionalUploadsDoNotLoseUpdates(t *testing.T) {
+	b, err := NewBucket(t.TempDir())
+	testutil.Ok(t, err)
+	if !slices.Contains(b.SupportedObjectUploadOptions(), objstore.IfMatch) {
+		t.Skip("the bucket does not support conditional uploads on this platform")
+	}
+
+	ctx := context.Background()
+	testutil.Ok(t, b.Upload(ctx, "counter", strings.NewReader("0")))
+
+	// Each worker increments the counter with If-Match, and retries when
+	// another upload holds the swap file or changed the counter first.
+	const workers, incrementsPerWorker = 4, 100
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for done := 0; done < incrementsPerWorker; {
+				n, version, err := readCounter(ctx, b)
+				if err != nil {
+					errs <- err
+					return
+				}
+				err = b.Upload(ctx, "counter", strings.NewReader(strconv.Itoa(n+1)), objstore.WithIfMatch(version))
+				switch {
+				case err == nil:
+					done++
+				case b.IsConditionNotMetErr(err), errors.Is(err, fs.ErrExist):
+				default:
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		testutil.Ok(t, err)
+	}
+
+	n, _, err := readCounter(ctx, b)
+	testutil.Ok(t, err)
+	testutil.Equals(t, workers*incrementsPerWorker, n)
+}
+
+// readCounter returns the value of the counter object and its version. It
+// retries until the version is the same before and after the read.
+func readCounter(ctx context.Context, b *Bucket) (int, *objstore.ObjectVersion, error) {
+	for {
+		before, err := b.Attributes(ctx, "counter")
+		if err != nil {
+			return 0, nil, err
+		}
+		r, err := b.Get(ctx, "counter")
+		if err != nil {
+			return 0, nil, err
+		}
+		data, err := io.ReadAll(r)
+		if closeErr := r.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return 0, nil, err
+		}
+		after, err := b.Attributes(ctx, "counter")
+		if err != nil {
+			return 0, nil, err
+		}
+		if before.Version == nil || after.Version == nil {
+			return 0, nil, errors.New("counter has no version")
+		}
+		if before.Version.Value != after.Version.Value {
+			continue
+		}
+		n, err := strconv.Atoi(string(data))
+		return n, before.Version, err
+	}
 }
