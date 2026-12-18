@@ -17,6 +17,7 @@ We use *breaking :warning:* to mark changes that are not backward compatible (re
 - [#257](https://github.com/thanos-io/objstore/pull/257) GCS: Add `endpoint` config for regional endpoints and GCS-compatible backends.
 - [#298](https://github.com/thanos-io/objstore/pull/298) GCS: Pass through a ContentType regardless of whether chunk size is set.
 - [#298](https://github.com/thanos-io/objstore/pull/298) Azure: Only set a header if the ContentType is set.
+- [#308](https://github.com/thanos-io/objstore/pull/308) GCS: Size the upload buffer to the object when the upload size is known and smaller than the chunk size.
 
 ### Fixed
 - [#312](https://github.com/thanos-io/objstore/pull/312) Filesystem: Fix concurrent conditional uploads that could both succeed, or replace an object with another upload's partial content, because a finished upload removed the swap file of the next upload.

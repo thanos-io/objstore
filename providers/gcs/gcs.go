@@ -413,6 +413,9 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 	if b.chunkSize > 0 {
 		w.ChunkSize = b.chunkSize
 	}
+	if size, err := objstore.TryToGetSize(r); err == nil && size < int64(w.ChunkSize) {
+		w.ChunkSize = int((size/googleapi.MinUploadChunkSize + 1) * googleapi.MinUploadChunkSize)
+	}
 
 	if uploadOpts.ContentType != "" {
 		w.ContentType = uploadOpts.ContentType
